@@ -3,3 +3,4 @@ uvicorn
 anthropic
 python-multipart
 Pillow
+httpx

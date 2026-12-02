@@ -8,7 +8,8 @@ import anthropic
 import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from PIL import Image
+from PIL import Image, ImageFilter
+from starlette.concurrency import run_in_threadpool
 
 # Ключи берутся из секретных настроек хостинга, в коде их нет.
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
@@ -193,3 +194,71 @@ async def studio(
     if not found:
         raise HTTPException(status_code=502, detail=f"Google не вернул картинку: {str(data)[:600]}")
     return Response(content=base64.b64decode(found["data"]), media_type=found.get("mime_type", "image/jpeg"))
+
+
+# ---------- Бесплатный вариант: вырезаем фон библиотекой rembg ----------
+_rembg_session = None
+
+
+def get_rembg_session():
+    """Модель загружается при первом запросе (первый раз это занимает время)."""
+    global _rembg_session
+    if _rembg_session is None:
+        from rembg import new_session
+        _rembg_session = new_session(os.environ.get("REMBG_MODEL", "u2netp"))
+    return _rembg_session
+
+
+def compose_on_white(cut: Image.Image, ratio: str) -> bytes:
+    """Ставит вырезанный товар (RGBA) по центру белого холста с мягкой тенью."""
+    size = (1200, 1200) if ratio == "1:1" else (900, 1200)
+    bbox = cut.getbbox()
+    if bbox:
+        cut = cut.crop(bbox)
+    max_w, max_h = int(size[0] * 0.84), int(size[1] * 0.84)
+    scale = min(max_w / cut.width, max_h / cut.height)
+    new_size = (max(1, int(cut.width * scale)), max(1, int(cut.height * scale)))
+    cut = cut.resize(new_size, Image.LANCZOS)
+
+    canvas = Image.new("RGB", size, (255, 255, 255))
+    x = (size[0] - cut.width) // 2
+    y = (size[1] - cut.height) // 2
+
+    # мягкая тень под товаром
+    blur = max(4, int(size[0] * 0.015))
+    alpha = cut.split()[3].point(lambda a: int(a * 0.28)).filter(ImageFilter.GaussianBlur(blur))
+    shadow = Image.new("RGBA", cut.size, (0, 0, 0, 255))
+    shadow.putalpha(alpha)
+    canvas.paste(shadow, (x, y + int(size[1] * 0.012)), shadow)
+    canvas.paste(cut, (x, y), cut)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def process_free(raw: bytes, ratio: str) -> bytes:
+    from rembg import remove
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    img.thumbnail((1200, 1200))
+    cut = remove(img, session=get_rembg_session()).convert("RGBA")
+    return compose_on_white(cut, ratio)
+
+
+@app.post("/studio-free")
+async def studio_free(
+    photo: UploadFile = File(...),
+    ratio: str = Form("1:1"),
+    x_app_token: Optional[str] = Header(None),
+):
+    """Бесплатно: вырезаем фон и ставим настоящий товар на белый фон. ratio: 1:1 (Ozon) или 3:4 (WB)."""
+    if APP_TOKEN and x_app_token != APP_TOKEN:
+        raise HTTPException(status_code=401, detail="Неверный пароль")
+    if ratio not in ("1:1", "3:4"):
+        raise HTTPException(status_code=400, detail="ratio должен быть 1:1 или 3:4")
+    raw = await photo.read()
+    try:
+        data = await run_in_threadpool(process_free, raw, ratio)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Не удалось обработать фото: {type(e).__name__}: {str(e)[:300]}")
+    return Response(content=data, media_type="image/jpeg")

@@ -17,7 +17,7 @@ MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 app = FastAPI(title="Photo to marketplace cards")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-PROMPT = """Ты эксперт по карточкам товаров на российских маркетплейсах. По фото товара составь карточки для Wildberries и Ozon и заполни форму save_cards.
+PROMPT = """Ты эксперт по карточкам товаров на российских маркетплейсах. По фото товара составь карточки для Wildberries и Ozon и обязательно заполни форму, вызвав инструмент save_cards. Больше ничего не пиши, только вызови инструмент.
 Правила:
 - Не выдумывай то, чего не видно на фото: неизвестное оставь пустой строкой и добавь название поля в uncertain.
 - WB: название до 60 символов, без капса и эмодзи; описание 1000-2000 символов, связный текст с ключевыми словами; 10-15 поисковых фраз.
@@ -93,23 +93,25 @@ def run_cards(raw_photos: List[bytes], hint: Optional[str], token: Optional[str]
         text += "\nПодсказка от продавца: " + hint[:500]
     content.append({"type": "text", "text": text})
 
-    try:
-        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-        resp = client.messages.create(
-            model=MODEL,
-            max_tokens=8000,
-            tools=[{"name": "save_cards", "description": "Сохранить готовые карточки товара", "input_schema": SCHEMA}],
-            tool_choice={"type": "tool", "name": "save_cards"},
-            messages=[{"role": "user", "content": content}],
-        )
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Ошибка при обращении к Claude: {e}")
-
-    if resp.stop_reason == "max_tokens":
+    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+    last_reason = ""
+    for attempt in range(2):
+        try:
+            resp = client.messages.create(
+                model=MODEL,
+                max_tokens=8000,
+                tools=[{"name": "save_cards", "description": "Сохранить готовые карточки товара", "input_schema": SCHEMA}],
+                tool_choice={"type": "auto"},
+                messages=[{"role": "user", "content": content}],
+            )
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Ошибка при обращении к Claude: {e}")
+        last_reason = resp.stop_reason
+        for block in resp.content:
+            if block.type == "tool_use":
+                return block.input
+    if last_reason == "max_tokens":
         raise HTTPException(status_code=502, detail="Ответ получился слишком длинным, попробуйте ещё раз")
-    for block in resp.content:
-        if block.type == "tool_use":
-            return block.input
     raise HTTPException(status_code=502, detail="Claude не вернул карточку, попробуйте ещё раз")
 
 

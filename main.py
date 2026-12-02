@@ -44,23 +44,18 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/cards")
-async def make_cards(
-    photos: List[UploadFile] = File(...),
-    hint: Optional[str] = Form(None),
-    x_app_token: Optional[str] = Header(None),
-):
-    if APP_TOKEN and x_app_token != APP_TOKEN:
+def run_cards(raw_photos: List[bytes], hint: Optional[str], token: Optional[str]):
+    if APP_TOKEN and token != APP_TOKEN:
         raise HTTPException(status_code=401, detail="Неверный пароль")
     if not ANTHROPIC_API_KEY:
         raise HTTPException(status_code=500, detail="На сервере не задан ANTHROPIC_API_KEY")
-    if not photos or len(photos) > 4:
+    if not raw_photos or len(raw_photos) > 4:
         raise HTTPException(status_code=400, detail="Нужно от 1 до 4 фото")
 
     content = []
-    for p in photos:
+    for raw in raw_photos:
         try:
-            data = prepare_image(await p.read())
+            data = prepare_image(raw)
         except Exception:
             raise HTTPException(status_code=400, detail="Не удалось прочитать фото")
         content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": data}})
@@ -75,8 +70,28 @@ async def make_cards(
         resp = client.messages.create(
             model=MODEL, max_tokens=3000, messages=[{"role": "user", "content": content}]
         )
-        raw = "".join(b.text for b in resp.content if b.type == "text")
-        match = re.search(r"\{.*\}", raw, re.S)
+        raw_text = "".join(b.text for b in resp.content if b.type == "text")
+        match = re.search(r"\{.*\}", raw_text, re.S)
         return json.loads(match.group(0))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Ошибка при обращении к Claude: {e}")
+
+
+@app.post("/cards")
+async def make_cards(
+    photos: List[UploadFile] = File(...),
+    hint: Optional[str] = Form(None),
+    x_app_token: Optional[str] = Header(None),
+):
+    """Для приложения: до 4 фото сразу."""
+    return run_cards([await p.read() for p in photos], hint, x_app_token)
+
+
+@app.post("/test")
+async def test_card(
+    photo: UploadFile = File(...),
+    hint: Optional[str] = Form(None),
+    x_app_token: Optional[str] = Header(None),
+):
+    """Для проверки на странице /docs: одно фото, обычная кнопка выбора файла."""
+    return run_cards([await photo.read()], hint, x_app_token)

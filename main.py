@@ -196,17 +196,49 @@ async def studio(
     return Response(content=base64.b64decode(found["data"]), media_type=found.get("mime_type", "image/jpeg"))
 
 
-# ---------- Бесплатный вариант: вырезаем фон библиотекой rembg ----------
-_rembg_session = None
+# ---------- Бесплатный вариант: вырезаем фон маленькой моделью (u2netp) ----------
+MODEL_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+MODEL_PATH = "/tmp/u2netp.onnx"
+_sess = None
 
 
-def get_rembg_session():
-    """Модель загружается при первом запросе (первый раз это занимает время)."""
-    global _rembg_session
-    if _rembg_session is None:
-        from rembg import new_session
-        _rembg_session = new_session(os.environ.get("REMBG_MODEL", "u2netp"))
-    return _rembg_session
+def get_session():
+    """Модель (около 5 МБ) скачивается при первом запросе и держится в памяти."""
+    global _sess
+    if _sess is None:
+        import onnxruntime as ort
+
+        if not os.path.exists(MODEL_PATH) or os.path.getsize(MODEL_PATH) < 1_000_000:
+            r = httpx.get(MODEL_URL, follow_redirects=True, timeout=120)
+            r.raise_for_status()
+            with open(MODEL_PATH, "wb") as f:
+                f.write(r.content)
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        _sess = ort.InferenceSession(MODEL_PATH, sess_options=so, providers=["CPUExecutionProvider"])
+    return _sess
+
+
+def cutout(img: Image.Image) -> Image.Image:
+    """Вырезает товар: возвращает картинку с прозрачным фоном (RGBA)."""
+    import numpy as np
+
+    sess = get_session()
+    small = img.convert("RGB").resize((320, 320), Image.LANCZOS)
+    arr = np.asarray(small, dtype=np.float32)
+    arr = arr / max(float(arr.max()), 1e-6)
+    arr = (arr - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    arr = arr.transpose(2, 0, 1)[None].astype(np.float32)
+    out = sess.run(None, {sess.get_inputs()[0].name: arr})[0][0][0]
+    mi, ma = float(out.min()), float(out.max())
+    out = (out - mi) / (ma - mi + 1e-8)
+    mask = Image.fromarray((out * 255).astype("uint8"), "L").resize(img.size, Image.LANCZOS)
+    mask = mask.point(lambda v: 0 if v < 25 else (255 if v > 230 else v))
+    rgba = img.convert("RGBA")
+    rgba.putalpha(mask)
+    return rgba
 
 
 def compose_on_white(cut: Image.Image, ratio: str) -> bytes:
@@ -238,11 +270,9 @@ def compose_on_white(cut: Image.Image, ratio: str) -> bytes:
 
 
 def process_free(raw: bytes, ratio: str) -> bytes:
-    from rembg import remove
     img = Image.open(io.BytesIO(raw)).convert("RGB")
-    img.thumbnail((1200, 1200))
-    cut = remove(img, session=get_rembg_session()).convert("RGBA")
-    return compose_on_white(cut, ratio)
+    img.thumbnail((1000, 1000))
+    return compose_on_white(cutout(img), ratio)
 
 
 @app.post("/studio-free")

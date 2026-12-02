@@ -1,9 +1,7 @@
 """Сервер («кухня»): принимает фото товара и возвращает тексты для WB и Ozon."""
 import base64
 import io
-import json
 import os
-import re
 from typing import List, Optional
 
 import anthropic
@@ -19,15 +17,45 @@ MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 app = FastAPI(title="Photo to marketplace cards")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-PROMPT = """Ты эксперт по карточкам товаров на российских маркетплейсах. По фото товара составь карточки для Wildberries и Ozon.
-Не выдумывай то, чего не видно: неизвестное оставь пустой строкой "" и добавь название поля в "uncertain".
-Верни ТОЛЬКО JSON без markdown:
-{"category":"предполагаемая категория",
-"wb":{"title":"до 60 символов, без капса и эмодзи","description":"1000-2000 символов, связный текст с ключевыми словами","characteristics":{"Бренд":"","Цвет":"","Материал":"","Страна производства":"","Комплектация":""},"keywords":["10-15 поисковых фраз"]},
-"oz":{"title":"Тип + Бренд + Модель + ключевые признаки, до 200 символов","annotation":"1000-3000 символов, структурированное описание","characteristics":{"Тип":"","Бренд":"","Цвет":"","Материал":"","Страна-изготовитель":"","Комплектация":""},"keywords":["10-15 слов"],"hashtags":["5-10 хештегов без #"]},
-"infographic":{"headline":"до 22 символов","benefits":["3-4 преимущества до 26 символов"],"badge":"до 12 символов"},
-"uncertain":["поля для проверки"]}
-Добавь в characteristics другие характеристики, которые видны на фото. Пиши по-русски."""
+PROMPT = """Ты эксперт по карточкам товаров на российских маркетплейсах. По фото товара составь карточки для Wildberries и Ozon и заполни форму save_cards.
+Правила:
+- Не выдумывай то, чего не видно на фото: неизвестное оставь пустой строкой и добавь название поля в uncertain.
+- WB: название до 60 символов, без капса и эмодзи; описание 1000-2000 символов, связный текст с ключевыми словами; 10-15 поисковых фраз.
+- Ozon: название по формуле Тип + Бренд + Модель + ключевые признаки, до 200 символов; аннотация 1000-3000 символов, структурированная; 10-15 ключевых слов; 5-10 хештегов без символа #.
+- Характеристики: Бренд, Цвет, Материал, Страна производства, Комплектация и другие, которые видны на фото.
+- Инфографика: заголовок до 22 символов, 3-4 преимущества до 26 символов каждое, бейдж до 12 символов.
+Пиши по-русски."""
+
+STR = {"type": "string"}
+STR_LIST = {"type": "array", "items": STR}
+DICT = {"type": "object", "additionalProperties": STR}
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "category": STR,
+        "wb": {
+            "type": "object",
+            "properties": {"title": STR, "description": STR, "characteristics": DICT, "keywords": STR_LIST},
+            "required": ["title", "description", "characteristics", "keywords"],
+        },
+        "oz": {
+            "type": "object",
+            "properties": {
+                "title": STR, "annotation": STR, "characteristics": DICT,
+                "keywords": STR_LIST, "hashtags": STR_LIST,
+            },
+            "required": ["title", "annotation", "characteristics", "keywords", "hashtags"],
+        },
+        "infographic": {
+            "type": "object",
+            "properties": {"headline": STR, "benefits": STR_LIST, "badge": STR},
+            "required": ["headline", "benefits", "badge"],
+        },
+        "uncertain": STR_LIST,
+    },
+    "required": ["category", "wb", "oz", "infographic", "uncertain"],
+}
 
 
 def prepare_image(raw: bytes) -> str:
@@ -68,13 +96,21 @@ def run_cards(raw_photos: List[bytes], hint: Optional[str], token: Optional[str]
     try:
         client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
         resp = client.messages.create(
-            model=MODEL, max_tokens=3000, messages=[{"role": "user", "content": content}]
+            model=MODEL,
+            max_tokens=8000,
+            tools=[{"name": "save_cards", "description": "Сохранить готовые карточки товара", "input_schema": SCHEMA}],
+            tool_choice={"type": "tool", "name": "save_cards"},
+            messages=[{"role": "user", "content": content}],
         )
-        raw_text = "".join(b.text for b in resp.content if b.type == "text")
-        match = re.search(r"\{.*\}", raw_text, re.S)
-        return json.loads(match.group(0))
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Ошибка при обращении к Claude: {e}")
+
+    if resp.stop_reason == "max_tokens":
+        raise HTTPException(status_code=502, detail="Ответ получился слишком длинным, попробуйте ещё раз")
+    for block in resp.content:
+        if block.type == "tool_use":
+            return block.input
+    raise HTTPException(status_code=502, detail="Claude не вернул карточку, попробуйте ещё раз")
 
 
 @app.post("/cards")

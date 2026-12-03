@@ -258,10 +258,13 @@ def compose_on_white(cut: Image.Image, ratio: str) -> bytes:
 
     # мягкая тень под товаром
     blur = max(4, int(size[0] * 0.015))
-    alpha = cut.split()[3].point(lambda a: int(a * 0.28)).filter(ImageFilter.GaussianBlur(blur))
-    shadow = Image.new("RGBA", cut.size, (0, 0, 0, 255))
+    pad = blur * 3
+    alpha = Image.new("L", (cut.width + pad * 2, cut.height + pad * 2), 0)
+    alpha.paste(cut.split()[3].point(lambda a: int(a * 0.28)), (pad, pad))
+    alpha = alpha.filter(ImageFilter.GaussianBlur(blur))
+    shadow = Image.new("RGBA", alpha.size, (0, 0, 0, 255))
     shadow.putalpha(alpha)
-    canvas.paste(shadow, (x, y + int(size[1] * 0.012)), shadow)
+    canvas.paste(shadow, (x - pad, y - pad + int(size[1] * 0.012)), shadow)
     canvas.paste(cut, (x, y), cut)
 
     buf = io.BytesIO()
@@ -291,4 +294,134 @@ async def studio_free(
         data = await run_in_threadpool(process_free, raw, ratio)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Не удалось обработать фото: {type(e).__name__}: {str(e)[:300]}")
+    return Response(content=data, media_type="image/jpeg")
+
+
+# ---------- Инфографика: карточка с заголовком, преимуществами и бейджем ----------
+from PIL import ImageDraw, ImageFont
+
+FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "DejaVuSans-Bold.ttf")
+
+
+def font(size: int):
+    try:
+        return ImageFont.truetype(FONT_PATH, size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+def fit_text(draw, text, max_w, start, minimum=14):
+    """Подбирает размер шрифта, чтобы текст влез в ширину."""
+    size = start
+    while size > minimum and draw.textlength(text, font=font(size)) > max_w:
+        size -= 2
+    return font(size)
+
+
+def make_infographic(product: Image.Image, ratio: str, headline: str, benefits: List[str],
+                     badge: str, accent: str, with_cutout: bool) -> bytes:
+    W, H = (1200, 1200) if ratio == "1:1" else (900, 1200)
+    canvas = Image.new("RGB", (W, H), (255, 255, 255))
+    # мягкий градиентный фон
+    top, bottom = (246, 243, 252), (226, 220, 242)
+    px = canvas.load()
+    for yy in range(H):
+        t = yy / (H - 1)
+        row = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+        for xx in range(W):
+            px[xx, yy] = row
+    d = ImageDraw.Draw(canvas)
+
+    # заголовок
+    head = (headline or "").strip().upper()
+    if head:
+        f = fit_text(d, head, W * 0.84, int(W * 0.085))
+        d.text((W / 2, H * 0.085), head, font=f, fill=(29, 29, 27), anchor="mm")
+
+    # область товара
+    area = (int(W * 0.08), int(H * 0.16), int(W * 0.92), int(H * 0.70))
+    aw, ah = area[2] - area[0], area[3] - area[1]
+    if with_cutout:
+        item = product
+        bbox = item.getbbox()
+        if bbox:
+            item = item.crop(bbox)
+        scale = min(aw * 0.94 / item.width, ah * 0.94 / item.height)
+        item = item.resize((max(1, int(item.width * scale)), max(1, int(item.height * scale))), Image.LANCZOS)
+        ix, iy = area[0] + (aw - item.width) // 2, area[1] + (ah - item.height) // 2
+        blur = max(4, int(W * 0.015))
+        pad = blur * 3
+        a = Image.new("L", (item.width + pad * 2, item.height + pad * 2), 0)
+        a.paste(item.split()[3].point(lambda v: int(v * 0.28)), (pad, pad))
+        a = a.filter(ImageFilter.GaussianBlur(blur))
+        sh = Image.new("RGBA", a.size, (0, 0, 0, 255)); sh.putalpha(a)
+        canvas.paste(sh, (ix - pad, iy - pad + int(H * 0.012)), sh)
+        canvas.paste(item, (ix, iy), item)
+    else:
+        item = product.convert("RGB")
+        scale = min(aw / item.width, ah / item.height)
+        item = item.resize((max(1, int(item.width * scale)), max(1, int(item.height * scale))), Image.LANCZOS)
+        panel = Image.new("RGB", (aw, ah), (255, 255, 255))
+        mask = Image.new("L", (aw, ah), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, aw, ah), radius=int(W * 0.04), fill=255)
+        panel.paste(item, ((aw - item.width) // 2, (ah - item.height) // 2))
+        canvas.paste(panel, (area[0], area[1]), mask)
+
+    # плашки с преимуществами
+    try:
+        color = tuple(int(accent.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+    except Exception:
+        color = (122, 44, 240)
+    items = [b.strip() for b in benefits if b.strip()][:4]
+    bh, gap, y = int(H * 0.055), int(H * 0.012), int(H * 0.72)
+    for text in items:
+        d.rounded_rectangle((int(W * 0.08), y, int(W * 0.92), y + bh), radius=bh // 2, fill=color)
+        label = "\u2713  " + text
+        f = fit_text(d, label, W * 0.74, int(bh * 0.46), 12)
+        d.text((int(W * 0.12), y + bh / 2), label, font=f, fill=(255, 255, 255), anchor="lm")
+        y += bh + gap
+
+    # бейдж
+    b = (badge or "").strip().upper()
+    if b:
+        r = int(W * 0.09); cx, cy = int(W * 0.83), int(H * 0.2)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(255, 204, 0))
+        f = fit_text(d, b, r * 1.6, int(r * 0.34), 10)
+        d.text((cx, cy), b, font=f, fill=(29, 29, 27), anchor="mm")
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def process_card(raw: bytes, ratio, headline, benefits, badge, accent, use_cutout) -> bytes:
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    img.thumbnail((1000, 1000))
+    product = cutout(img) if use_cutout else img
+    return make_infographic(product, ratio, headline, benefits, badge, accent, use_cutout)
+
+
+@app.post("/card")
+async def card(
+    photo: UploadFile = File(...),
+    ratio: str = Form("1:1"),
+    headline: str = Form(""),
+    benefits: str = Form(""),
+    badge: str = Form(""),
+    accent: str = Form("#7a2cf0"),
+    use_cutout: bool = Form(True),
+    x_app_token: Optional[str] = Header(None),
+):
+    """Готовая карточка-инфографика. benefits: по одному преимуществу в строке. ratio: 1:1 (Ozon) или 3:4 (WB)."""
+    if APP_TOKEN and x_app_token != APP_TOKEN:
+        raise HTTPException(status_code=401, detail="Неверный пароль")
+    if ratio not in ("1:1", "3:4"):
+        raise HTTPException(status_code=400, detail="ratio должен быть 1:1 или 3:4")
+    raw = await photo.read()
+    try:
+        data = await run_in_threadpool(
+            process_card, raw, ratio, headline[:40], benefits.split("\n"), badge[:14], accent, use_cutout
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Не удалось собрать карточку: {type(e).__name__}: {str(e)[:300]}")
     return Response(content=data, media_type="image/jpeg")
